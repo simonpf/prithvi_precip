@@ -7,6 +7,7 @@ Provides conversion function to convert E3SM model output to corresponding MERRA
 
 from functools import cache, cached_property
 from datetime import datetime
+import os
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 

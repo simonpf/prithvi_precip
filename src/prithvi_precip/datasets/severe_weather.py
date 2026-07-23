@@ -609,5 +609,4 @@ class AutoregressiveSevereWeatherForecastDataset(DirectSevereWeatherForecastData
             new_index = self.rng.integers(0, len(self))
             return self[new_index]
 
-        #x, targets = _transform_data(x, targets, roll, flip)
         return x, targets

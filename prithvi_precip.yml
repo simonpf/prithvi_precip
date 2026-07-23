@@ -1,4 +1,4 @@
-name: prithvi_precip
+name: prithvi_precip_test
 channels:
   - nvidia
   - conda-forge
@@ -7,12 +7,15 @@ dependencies:
     - cftime
     - jupyterlab
     - matplotlib
+    - libstdcxx>=14
+    - libgcc>=14"
     - numpy
     - xarray
     - pip
     - pip:
-        - "git+https://github.com/NASA-IMPACT/Prithvi-WxC"
-        - "git+https://github.com/simonpf/pytorch_retrieve"
         - --extra-index-url https://download.pytorch.org/whl/cu118
+        - torch
         - torchvision
         - torchaudio
+        - "git+https://github.com/NASA-IMPACT/Prithvi-WxC"
+        - "git+https://github.com/simonpf/pytorch_retrieve@9ac1ea64a1faeef74495428299c1d2042b853263"

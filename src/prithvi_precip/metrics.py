@@ -72,6 +72,31 @@ class Metric:
             array = getattr(self, name)
             array[:] = 0.0
 
+    @staticmethod
+    def _filter_and_weight(
+            lats: np.ndarray,
+            prediction: np.ndarray,
+            target: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Filter out samples with non-finite target values and calculate latitude-based
+        weights for the remaining samples.
+
+        Args:
+            lats: The latitude coordinates of the results.
+            prediction: An np.ndarray containing the predicted values.
+            target: An np.ndarray containing the reference values.
+
+        Return:
+            A tuple '(prediction, target, weights)' containing the filtered predictions
+            and targets and the corresponding latitude weights.
+        """
+        valid = np.isfinite(target)
+        prediction = prediction[valid]
+        target = target[valid]
+        weights = np.cos(np.deg2rad(lats[valid]))
+        return prediction, target, weights
+
     def __getstate__(self):
         """
         Get state dictionary to pickle.
@@ -173,12 +198,7 @@ class Bias(QuantificationMetric):
              prediction: An np.ndarray containing the predicted values.
              target: An np.ndarray containing the reference values.
         """
-        pred = prediction
-        valid = np.isfinite(target)
-        pred = pred[valid]
-        target = target[valid]
-        lats = lats[valid]
-        weights = np.cos(np.deg2rad(lats))
+        pred, target, weights = self._filter_and_weight(lats, prediction, target)
 
         with self.lock:
             self.x_sum += (weights * pred).sum()
@@ -187,11 +207,10 @@ class Bias(QuantificationMetric):
 
     def compute(self, name: Optional[str] = None) -> xr.Dataset:
         """
-        Calculate the MSE for all results passed to this metric object.
+        Calculate the bias for all results passed to this metric object.
 
         Return:
-            An xarray.Dataset containing a single, scalar variable 'mse' containing the
-            MSE for the assessed results.
+            An xarray.Dataset containing a single, scalar variable 'bias' or 'bias_{name}'.
         """
         with np.errstate(invalid="ignore"):
             if self.relative:
@@ -245,12 +264,7 @@ class MSE(QuantificationMetric):
             prediction: An np.ndarray containing the predicted values.
             target: An np.ndarray containing the reference values.
         """
-        pred = prediction
-        valid = np.isfinite(target)
-        pred = pred[valid]
-        target = target[valid]
-        lats = lats[valid]
-        weights = np.cos(np.deg2rad(lats))
+        pred, target, weights = self._filter_and_weight(lats, prediction, target)
 
         with self.lock:
             self.target += (target * weights).sum()
@@ -330,13 +344,7 @@ class CorrelationCoef(QuantificationMetric):
             prediction: An np.ndarray containing the predicted values.
             target: An np.ndarray containing the reference values.
         """
-        pred = prediction
-        valid = np.isfinite(target)
-
-        pred = pred[valid]
-        target = target[valid]
-        lats = lats[valid]
-        weights = np.cos(np.deg2rad(lats))
+        pred, target, weights = self._filter_and_weight(lats, prediction, target)
 
         with self.lock:
             self.x_sum += (pred * weights).sum()
@@ -349,10 +357,11 @@ class CorrelationCoef(QuantificationMetric):
 
     def compute(self) -> xr.Dataset:
         """
-        Calculate the bias for all results passed to this metric object.
+        Calculate the correlation coefficient for all results passed to this metric object.
 
         Return:
-            An xarray.Dataset containing a single, scalar variable 'bias' or 'bias_{name}'.
+            An xarray.Dataset containing a single, scalar variable 'correlation_coef' or
+            'correlation_coef_{name}'.
 
         """
         with np.errstate(invalid='ignore'):
@@ -453,10 +462,10 @@ class CRPS(ProbabilisticQuantificationMetric):
 
     def compute(self) -> xr.Dataset:
         """
-        Calculate the bias for all results passed to this metric object.
+        Calculate the CRPS for all results passed to this metric object.
 
         Return:
-            An xarray.Dataset containing a single, scalar variable 'bias' or 'bias_{name}'.
+            An xarray.Dataset containing a single, scalar variable 'crps'.
 
         """
         with np.errstate(invalid='ignore'):
@@ -649,73 +658,69 @@ class SEEPS(QuantificationMetric):
             "latitude": (("samples",), lats),
             "longitude": (("samples",), lons),
         })
-        try:
-            if coords.samples.size == 0:
-                return None
+        if coords.samples.size == 0:
+            return None
 
-            clim = self.climatology[["surface_precip_second_tercile", "p_dry"]].interp(
-                month=coords.month,
-                hour=coords.hour,
-                latitude=coords.latitude,
-                longitude=coords.longitude,
-                method="nearest"
-            )
-            spt = clim.surface_precip_second_tercile.data
-            p_1 = clim.p_dry.data
-            p_2 = (1.0 - p_1) * 2.0 / 3.0
-            p_3 = (1.0 - p_1) / 3.0
+        clim = self.climatology[["surface_precip_second_tercile", "p_dry"]].interp(
+            month=coords.month,
+            hour=coords.hour,
+            latitude=coords.latitude,
+            longitude=coords.longitude,
+            method="nearest"
+        )
+        spt = clim.surface_precip_second_tercile.data
+        p_1 = clim.p_dry.data
+        p_2 = (1.0 - p_1) * 2.0 / 3.0
+        p_3 = (1.0 - p_1) / 3.0
 
-            classes_target = np.zeros_like(target, dtype=np.uint64)
-            classes_target[target < self.dry_threshold] = 0
-            classes_target[self.dry_threshold <= target] = 1
-            classes_target[spt <= target] = 2
+        classes_target = np.zeros_like(target, dtype=np.uint64)
+        classes_target[target < self.dry_threshold] = 0
+        classes_target[self.dry_threshold <= target] = 1
+        classes_target[spt <= target] = 2
 
-            if np.issubdtype(pred.dtype, np.integer):
-                classes_pred = pred
-            else:
-                classes_pred = np.zeros_like(pred, dtype=np.uint64)
-                classes_pred[pred < self.dry_threshold] = 0
-                classes_pred[self.dry_threshold <= pred] = 1
-                classes_pred[spt <= pred] = 2
+        if np.issubdtype(pred.dtype, np.integer):
+            classes_pred = pred
+        else:
+            classes_pred = np.zeros_like(pred, dtype=np.uint64)
+            classes_pred[pred < self.dry_threshold] = 0
+            classes_pred[self.dry_threshold <= pred] = 1
+            classes_pred[spt <= pred] = 2
 
-            zeros = np.zeros_like(p_1)
-            with warnings.catch_warnings():
-                warnings.filterwarnings("ignore")
-                costs = np.stack(np.array([
-                    np.stack([zeros, 1.0 / (1.0 - p_1), 1.0 / p_3 + 1.0 / (1.0 - p_1)]),
-                    np.stack([1.0 / p_1, zeros, 1.0 / p_3]),
-                    np.stack([1 / p_1 + 1.0 / (1.0 - p_3), 1.0 / (1.0 - p_3), zeros])
-                ]))
+        zeros = np.zeros_like(p_1)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore")
+            costs = np.stack(np.array([
+                np.stack([zeros, 1.0 / (1.0 - p_1), 1.0 / p_3 + 1.0 / (1.0 - p_1)]),
+                np.stack([1.0 / p_1, zeros, 1.0 / p_3]),
+                np.stack([1 / p_1 + 1.0 / (1.0 - p_3), 1.0 / (1.0 - p_3), zeros])
+            ]))
 
-            scores = 0.5 * costs[classes_pred, classes_target, np.arange(p_1.size)]
-            valid = np.isfinite(scores) * (p_1 < 0.85)
-            scores = scores[valid]
-            weights = np.ones_like(weights[valid])
+        scores = 0.5 * costs[classes_pred, classes_target, np.arange(p_1.size)]
+        valid = np.isfinite(scores) * (p_1 < 0.85)
+        scores = scores[valid]
+        weights = np.ones_like(weights[valid])
 
-            bins = np.arange(4)
-            classes = np.histogram2d(
-                classes_pred[valid],
-                classes_target[valid],
-                bins=bins,
-                weights=scores
-            )[0]
+        bins = np.arange(4)
+        classes = np.histogram2d(
+            classes_pred[valid],
+            classes_target[valid],
+            bins=bins,
+            weights=scores
+        )[0]
 
-            with self.lock:
-                self.seeps += (weights * scores).sum()
-                self.counts += weights.sum()
-                self.classes += classes
-        except Exception as exc:
-            raise exc
-            pass
+        with self.lock:
+            self.seeps += (weights * scores).sum()
+            self.counts += weights.sum()
+            self.classes += classes
 
 
     def compute(self, name: Optional[str] = None) -> xr.Dataset:
         """
-        Calculate the MSE for all results passed to this metric object.
+        Calculate the SEEPS score for all results passed to this metric object.
 
         Return:
-            An xarray.Dataset containing a single, scalar variable 'mse' containing the
-            MSE for the assessed results.
+            An xarray.Dataset containing a single, scalar variable 'seeps' containing the
+            SEEPS score for the assessed results.
         """
         with np.errstate(invalid="ignore"):
             seeps = self.seeps / self.counts
@@ -787,10 +792,10 @@ class ACC(CorrelationCoef):
 
     def compute(self) -> xr.Dataset:
         """
-        Calculate the bias for all results passed to this metric object.
+        Calculate the anomaly correlation coefficient for all results passed to this metric object.
 
         Return:
-            An xarray.Dataset containing a single, scalar variable 'bias' or 'bias_{name}'.
+            An xarray.Dataset containing a single, scalar variable 'acc'.
 
         """
         res = super().compute().rename(correlation_coef="acc")
@@ -924,10 +929,11 @@ class SpatialCorrelationCoef(QuantificationMetric):
 
     def compute(self) -> xr.Dataset:
         """
-        Calculate the bias for all results passed to this metric object.
+        Calculate the spatial correlation coefficient for all results passed to this metric object.
 
         Return:
-            An xarray.Dataset containing a single, scalar variable 'bias' or 'bias_{name}'.
+            An xarray.Dataset containing a single variable 'correlation_coef_dist' with the
+            correlation coefficient calculated for each spatial bin.
 
         """
         with np.errstate(invalid='ignore'):

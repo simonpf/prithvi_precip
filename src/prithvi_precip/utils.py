@@ -110,24 +110,18 @@ def load_position_signal(data_dir: Path) -> xr.Dataset:
     return np.stack([lats, lons], axis=0).astype(np.float32)
 
 
-def load_climatology(time: np.datetime64, data_dir: Path) -> np.ndarray:
+def _load_climatology_file(data_dir: Path, doy: int, hod: int) -> np.ndarray:
     """
-    Load climatology data.
+    Load surface and vertical climatology data for a given day-of-year and hour.
 
     Args:
-         time: A timestamp defining the time for which to load the input data.
          data_dir: The root directory containing the Prithvi-WxC training data.
+         doy: The day of year for which to load the climatology.
+         hod: The hour of day for which to load the climatology.
 
     Return:
-         A numpy array containing the climatology data for the given time.
+         A numpy array containing the combined surface and vertical climatology data.
     """
-    date = time.astype("datetime64[s]").item()
-    year = date.year
-    doy = (date - datetime(year=year, month=1, day=1)).days + 1
-    # No climatology for leap years :(.
-    doy = min(doy, 365)
-    hod = date.hour
-
     sfc_file = data_dir / "climatology" / f"climate_surface_doy{doy:03}_hour{hod:02}.nc"
     data_sfc = []
     with xr.open_dataset(sfc_file, engine="h5netcdf", chunks=None, cache=False) as sfc_data:
@@ -148,8 +142,27 @@ def load_climatology(time: np.datetime64, data_dir: Path) -> np.ndarray:
     data_vert = np.stack(data_vert, 0)
     data_vert = data_vert.reshape(-1, *data_vert.shape[2:])
 
-    data_combined = np.concatenate((data_sfc, data_vert), 0)
-    return data_combined
+    return np.concatenate((data_sfc, data_vert), 0)
+
+
+def load_climatology(time: np.datetime64, data_dir: Path) -> np.ndarray:
+    """
+    Load climatology data.
+
+    Args:
+         time: A timestamp defining the time for which to load the input data.
+         data_dir: The root directory containing the Prithvi-WxC training data.
+
+    Return:
+         A numpy array containing the climatology data for the given time.
+    """
+    date = time.astype("datetime64[s]").item()
+    year = date.year
+    doy = (date - datetime(year=year, month=1, day=1)).days + 1
+    # No climatology for leap years :(.
+    doy = min(doy, 365)
+    hod = date.hour
+    return _load_climatology_file(data_dir, doy, hod)
 
 
 def load_and_interp_climatology(time: np.datetime64, data_dir: Path) -> np.ndarray:
@@ -176,48 +189,15 @@ def load_and_interp_climatology(time: np.datetime64, data_dir: Path) -> np.ndarr
     doy = min(doy, 365)
     hod = date.hour
 
-    sfc_file_l = data_dir / "climatology" / f"climate_surface_doy{day_l:03}_hour{hod:02}.nc"
-    sfc_file_r = data_dir / "climatology" / f"climate_surface_doy{day_r:03}_hour{hod:02}.nc"
-    data_sfc_l = []
-    with xr.open_dataset(sfc_file_l, engine="h5netcdf", chunks=None, cache=False) as sfc_data:
-        for var in SURFACE_VARS:
-            data_sfc_l.append(sfc_data[var].data.copy().astype(np.float32))
-    del sfc_data
-    data_sfc_l = np.stack(data_sfc_l)
-    data_sfc_r = []
-    with xr.open_dataset(sfc_file_r, engine="h5netcdf", chunks=None, cache=False) as sfc_data:
-        for var in SURFACE_VARS:
-            data_sfc_r.append(sfc_data[var].data.copy().astype(np.float32))
-    del sfc_data
-    data_sfc_r = np.stack(data_sfc_r)
     if day_l < day_r:
         w_r = (doy - day_l) / (day_r - day_l)
     else:
         w_r = (doy - day_l) / (365 + day_r - day_l)
     w_l = 1.0 - w_r
-    data_sfc = w_l * data_sfc_l + w_r * data_sfc_r
 
-    vert_file_l = data_dir / "climatology" / f"climate_vertical_doy{day_l:03}_hour{hod:02}.nc"
-    data_vert_l = []
-    with xr.open_dataset(vert_file_l, engine="h5netcdf", chunks=None, cache=False) as data_vert:
-        for var in VERTICAL_VARS:
-            data_vert_l.append(np.flip(data_vert[var].data.copy().astype(np.float32), 0))
-    del data_vert
-    data_vert_l = np.stack(data_vert_l, 0)
-    data_vert_l = data_vert_l.reshape(-1, *data_vert_l.shape[2:])
-
-    vert_file_r = data_dir / "climatology" / f"climate_vertical_doy{day_r:03}_hour{hod:02}.nc"
-    data_vert_r = []
-    with xr.open_dataset(vert_file_r, engine="h5netcdf", chunks=None, cache=False) as data_vert:
-        for var in VERTICAL_VARS:
-            data_vert_r.append(np.flip(data_vert[var].data.copy().astype(np.float32), 0))
-    del data_vert
-    data_vert_r = np.stack(data_vert_r, 0)
-    data_vert_r = data_vert_r.reshape(-1, *data_vert_r.shape[2:])
-    data_vert = w_l * data_vert_l + w_r * data_vert_r
-
-    data_combined = np.concatenate((data_sfc, data_vert), 0)
-    return data_combined
+    data_l = _load_climatology_file(data_dir, day_l, hod)
+    data_r = _load_climatology_file(data_dir, day_r, hod)
+    return w_l * data_l + w_r * data_r
 
 
 def load_static_input(time: np.datetime64, data_dir: Path) -> np.ndarray:
@@ -296,7 +276,7 @@ def to_datetime64(time):
     try:
         return pd.to_datetime(time).to_datetime64()
     except ValueError:
-        raise ValueError("Could not convert '%s' to datetime object.")
+        raise ValueError(f"Could not convert '{time}' to datetime object.")
 
 
 def get_date(path: Path) -> datetime:

@@ -35,6 +35,28 @@ from ..utils import (
 LOGGER = logging.getLogger(__name__)
 
 
+def roll_zonal(tensor: torch.Tensor, roll: int) -> torch.Tensor:
+    """
+    Roll a tensor zonally (along the last dimension) by 'roll' pixels.
+    """
+    return torch.roll(tensor, roll, dims=-1)
+
+
+def flip_dim(tensor: torch.Tensor, dim: int) -> torch.Tensor:
+    """
+    Flip a tensor along the given dimension.
+    """
+    return torch.flip(tensor, dims=(dim,))
+
+
+def scale_tensor(tensor: torch.Tensor, scale: float) -> torch.Tensor:
+    """
+    Scale a tensor spatially via an affine transform.
+    """
+    from torchvision.transforms.v2.functional import affine
+    return affine(tensor, angle=0, translate=[0, 0], shear=0, scale=scale)
+
+
 def _transform_data(
         inpt: Dict[str, torch.Tensor],
         targets: torch.Tensor,
@@ -60,46 +82,45 @@ def _transform_data(
     coords = inpt["static"][:2]
     if 0 < roll:
         for var in ["x", "static", "climate"]:
-            inpt[var] = torch.roll(inpt[var], roll, dims=-1)
+            inpt[var] = roll_zonal(inpt[var], roll)
         if isinstance(targets, torch.Tensor):
-            targets = torch.roll(targets, roll, dims=-1)
+            targets = roll_zonal(targets, roll)
         else:
-            targets = {name: torch.roll(tnsr, roll, dims=-1) for name, tnsr in targets.items()}
+            targets = {name: roll_zonal(tnsr, roll) for name, tnsr in targets.items()}
 
         inpt["static"][:2] = coords
 
     if flip_v:
         for var in ["x", "static", "climate"]:
-            inpt[var] = torch.flip(inpt[var], dims=(-2,))
+            inpt[var] = flip_dim(inpt[var], -2)
         for var in ["x", "climate"]:
             inpt[var][..., 18, :, :] *= -1
             inpt[var][..., -14:, :, :] *= -1
         if isinstance(targets, torch.Tensor):
-            targets = torch.flip(targets, dims=(-2,))
+            targets = flip_dim(targets, -2)
         else:
-            targets = {name: torch.flip(tnsr, dims=(-2,)) for name, tnsr in targets.items()}
+            targets = {name: flip_dim(tnsr, -2) for name, tnsr in targets.items()}
         inpt["static"][:2] = coords
 
     if flip_h:
         for var in ["x", "static", "climate"]:
-            inpt[var] = torch.flip(inpt[var], dims=(-1,))
+            inpt[var] = flip_dim(inpt[var], -1)
         for var in ["x", "climate"]:
             inpt[var][..., 17, :, :] *= -1
             inpt[var][..., -28:-14, :, :] *= -1
         if isinstance(targets, torch.Tensor):
-            targets = torch.flip(targets, dims=(-1,))
+            targets = flip_dim(targets, -1)
         else:
-            targets = {name: torch.flip(tnsr, dims=(-1,)) for name, tnsr in targets.items()}
+            targets = {name: flip_dim(tnsr, -1) for name, tnsr in targets.items()}
         inpt["static"][:2] = coords
 
     if scale != 1.0:
-        from torchvision.transforms.v2.functional import affine
         for var in ["x", "static", "climate"]:
-            inpt[var] = affine(inpt[var], angle=0, translate=[0, 0], shear=0, scale=scale)
+            inpt[var] = scale_tensor(inpt[var], scale)
         if isinstance(targets, torch.Tensor):
-            targets = affine(targets[None], angle=0, translate=[0, 0], shear=0, scale=scale)[0]
+            targets = scale_tensor(targets[None], scale)[0]
         else:
-            targets = {name: affine(tnsr[None], angle=0, translate=[0, 0], shear=0, scale=scale)[0] for name, tnsr in targets.items()}
+            targets = {name: scale_tensor(tnsr[None], scale)[0] for name, tnsr in targets.items()}
 
     return inpt, targets
 
@@ -771,7 +792,6 @@ class AutoregressivePrecipForecastDataset(DirectPrecipForecastDataset):
             new_index = self.rng.integers(0, len(self))
             return self[new_index]
 
-        #x, targets = _transform_data(x, targets, roll, flip)
         return x, targets
 
 

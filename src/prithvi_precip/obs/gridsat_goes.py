@@ -12,7 +12,7 @@ from filelock import FileLock
 import logging
 from pathlib import Path
 import re
-from typing import Tuple
+from typing import List, Tuple
 
 import click
 from filelock import FileLock
@@ -181,7 +181,7 @@ def extract_observations_day(
     for rec in recs:
         try:
             extract_observations(output_path, rec.local_path, domain=domain, tile_dims=tile_dims)
-        except:
+        except Exception:
             LOGGER.exception(
                 "Encountered an error when processing input file %s.",
                 rec.local_path
@@ -190,6 +190,7 @@ def extract_observations_day(
 
 @click.argument('year', type=int)
 @click.argument('month', type=int)
+@click.argument('days', nargs=-1, type=int, required=False)
 @click.argument('output_path', type=click.Path())
 @click.option(
     '--domain',
@@ -219,6 +220,7 @@ def extract_observations_day(
 def extract_goes_observations(
         year: int,
         month: int,
+        days: List[int],
         output_path: str,
         domain: str,
         tile_dims: Tuple[int, int] = (30, 32),
@@ -230,14 +232,16 @@ def extract_goes_observations(
 
     YEAR: Year of the data to process (integer)
     MONTH: Month of the data to process (integer)
+    DAYS: Optional day numbers to restrict processing to (defaults to all days of the month)
     OUTPUT_PATH: Path to save the processed data (string/path)
     """
     if month < 1 or month > 12:
         click.echo("Error: Month must be between 1 and 12.")
         return
 
-    _, n_days = monthrange(year, month)
-    days = list(range(1, n_days + 1))
+    if len(days) == 0:
+        _, n_days = monthrange(year, month)
+        days = list(range(1, n_days + 1))
 
     tile_dims = tuple(map(int, tile_dims.split(",")))
 

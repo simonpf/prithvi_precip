@@ -18,7 +18,6 @@ import numpy as np
 import torch
 from torch import nn
 from scipy.signal import convolve
-import torch.distributed as dist
 import xarray as xr
 
 from .datasets import MERRAInputData
@@ -263,6 +262,62 @@ class SevereWeatherForecastDataset(MERRAInputData):
     def __len__(self):
         return trunc(len(self.input_indices) * self.sampling_rate)
 
+    def _sample_time_offset(self) -> np.timedelta64:
+        """
+        Random jitter applied to the reference time used to look up the static and
+        climatology input for a training sample. Subclasses may override this to
+        disable jitter.
+        """
+        return np.random.choice([-2.0, -1.0, 0.0, 1.0, 2.0]) * np.timedelta64(24, "h")
+
+    def _load_target(
+            self,
+            output_file: str,
+            lat_bounds: slice,
+            lon_bounds: slice
+    ) -> Dict[str, torch.Tensor]:
+        """
+        Load the target for a single training sample.
+
+        Args:
+            output_file: The name of the file containing the target for this sample,
+                relative to 'training_data_path'.
+            lat_bounds: The latitude slice to which to restrict the input.
+            lon_bounds: The longitude slice to which to restrict the input.
+
+        Return:
+            A dictionary mapping severe-weather categories to smoothed, thresholded
+            occurrence maps restricted to 'lat_bounds'/'lon_bounds'.
+        """
+        with xr.open_dataset(self.training_data_path / output_file, engine="h5netcdf", chunks=None, cache=False) as data:
+            LOGGER.debug("Loading severe weather mask from %s.", output_file)
+
+            data = data[self.conus_slices].compute()
+            tornado = data.tornado.data
+            hail = data.hail.data
+            wind = data.wind.data
+
+            k = self._smoothing_kernel(3.0)
+            tornado = convolve(tornado, k, mode="same")
+            hail = convolve(hail, k, mode="same")
+            wind = convolve(wind, k, mode="same")
+
+            tornado = np.minimum(tornado, 1.0)
+            hail = np.minimum(hail, 1.0)
+            wind = np.minimum(wind, 1.0)
+            severe = np.minimum(tornado + hail + wind, 1.0)
+
+            target = {
+                "tornado": torch.tensor(tornado).to(dtype=torch.float32),
+                "hail": torch.tensor(hail).to(dtype=torch.float32),
+                "wind": torch.tensor(wind).to(dtype=torch.float32),
+                "severe": torch.tensor(severe).to(dtype=torch.float32)
+            }
+
+        data.close()
+        del data
+        return target
+
     def __getitem__(self, ind: int) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Load and return a single data point from the dataset.
@@ -279,7 +334,7 @@ class SevereWeatherForecastDataset(MERRAInputData):
             input_times = [self.input_times[ind] for ind in self.input_indices[ind]]
             dynamic_in = [self.load_dynamic_data(path) for path in input_files]
 
-            static_time = input_times[-1] + np.random.choice([-2.0, -1.0, 0.0, 1.0, 2.0]) * np.timedelta64(24, "h")
+            static_time = input_times[-1] + self._sample_time_offset()
             static_in = torch.tensor(load_static_input(static_time, self.data_path))
 
             input_time = self.input_time
@@ -305,43 +360,14 @@ class SevereWeatherForecastDataset(MERRAInputData):
             inpt["lead_time"] = torch.tensor(lead_time / 24.0).to(dtype=torch.float32)
 
             if self.climate:
-                clim_time = output_time + np.random.choice([-2.0, -1.0, 0.0, 1.0, 2.0]) * np.timedelta64(24, "h")
+                clim_time = output_time + self._sample_time_offset()
                 climate = load_climatology(clim_time, self.data_path)
                 inpt["climate"] = transform(torch.tensor(climate))
 
-            print(input_files, output_file, lead_time)
-
-            with xr.open_dataset(self.training_data_path / output_file, engine="h5netcdf", chunks=None, cache=False) as data:
-                LOGGER.debug("Loading severe weather mask from %s.", output_file)
-
-                data = data[self.conus_slices].compute()
-                tornado = data.tornado.data
-                hail = data.hail.data
-                wind = data.wind.data
-
-                k = self._smoothing_kernel(3.0)
-                tornado = convolve(tornado, k, mode="same")
-                hail = convolve(hail, k, mode="same")
-                wind = convolve(wind, k, mode="same")
-
-                tornado = np.minimum(tornado, 1.0)
-                hail = np.minimum(hail, 1.0)
-                wind = np.minimum(wind, 1.0)
-                severe = np.minimum(tornado + hail + wind, 1.0)
-
-                target = {
-                    "tornado": torch.tensor(tornado).to(dtype=torch.float32),
-                    "hail": torch.tensor(hail).to(dtype=torch.float32),
-                    "wind": torch.tensor(wind).to(dtype=torch.float32),
-                    "severe": torch.tensor(severe).to(dtype=torch.float32)
-                }
-
-
-            data.close()
-            del data
-
             lat_bounds = self.conus_slices["latitude"]
             lon_bounds = self.conus_slices["longitude"]
+
+            target = self._load_target(output_file, lat_bounds, lon_bounds)
 
             if self.local:
                 inpt.update({
@@ -357,15 +383,12 @@ class SevereWeatherForecastDataset(MERRAInputData):
                 })
             return inpt, target
 
-        except Exception as exc:
-            raise exc
+        except Exception:
             LOGGER.exception(
-                "Encountered an error when load training sample %s. Falling back to another "
-                " randomly-chosen sample.",
+                "Encountered an error when load training sample %s.",
                 ind
             )
-            new_ind = np.random.randint(0, len(self))
-            return self[new_ind]
+            raise
 
 
     def get_direct_forecast_input(self, init_time: np.datetime64, target_step: int) -> Dict[str, torch.Tensor]:
@@ -514,82 +537,27 @@ class SeverePrecipForecastDataset(SevereWeatherForecastDataset):
     def __len__(self):
         return trunc(len(self.input_indices) * self.sampling_rate)
 
-    def __getitem__(self, ind: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _sample_time_offset(self) -> np.timedelta64:
         """
-        Load and return a single data point from the dataset.
+        No jitter is applied to the reference time for this dataset.
         """
-        lower = trunc(ind / self.sampling_rate)
-        upper = min(trunc((ind + 1) / self.sampling_rate), len(self.input_indices) - 1)
-        if lower < upper:
-            ind = self.rng.integers(lower, upper)
-        else:
-            ind = lower
+        return np.timedelta64(0, "h")
 
-        try:
-            input_files = [self.input_files[ind] for ind in self.input_indices[ind]]
-            input_times = [self.input_times[ind] for ind in self.input_indices[ind]]
-            dynamic_in = [self.load_dynamic_data(path) for path in input_files]
-
-            static_time = input_times[-1]
-            static_in = torch.tensor(load_static_input(static_time, self.data_path))
-
-            input_time = self.input_time
-
-            if self.center_meridionally:
-                transform = lambda tnsr: 0.5 * (tnsr[..., 1:, :] + tnsr[..., :-1, :])
-            else:
-                transform = partial(nn.functional.pad, pad=((0, 0, 0, -1)))
-
-            inpt = {
-                "x": transform(torch.stack(dynamic_in, 0)),
-                "static": transform(static_in),
-                "input_time": torch.tensor(input_time / 24.0).to(dtype=torch.float32),
-            }
-
-            inds = self.output_indices[ind]
-            inds = inds[0 <= inds]
-            output_ind = self.rng.choice(inds)
-            output_file = self.output_files[output_ind]
-            output_time = self.output_times[output_ind]
-
-            lead_time = (output_time - max(input_times)).astype("timedelta64[h]").astype(np.float32)
-            inpt["lead_time"] = torch.tensor(lead_time / 24.0).to(dtype=torch.float32)
-
-            if self.climate:
-                climate = load_climatology(output_time, self.data_path)
-                inpt["climate"] = transform(torch.tensor(climate))
-
-            with xr.open_dataset(self.training_data_path / output_file, engine="h5netcdf", chunks=None, cache=False) as data:
-                target = data.surface_precip.data
-            data.close()
-            del data
-
-            lat_bounds = self.conus_slices["latitude"]
-            lon_bounds = self.conus_slices["longitude"]
-
-            if self.local:
-                inpt.update({
-                    "x": inpt["x"][..., lat_bounds, lon_bounds],
-                    "climate": inpt["climate"][..., lat_bounds, lon_bounds],
-                    "static": inpt["static"][..., lat_bounds, lon_bounds],
-                })
-            else:
-                inpt.update({
-                    "x_regional": inpt["x"][..., lat_bounds, lon_bounds],
-                    "climate_regional": inpt["climate"][..., lat_bounds, lon_bounds],
-                    "static_regional": inpt["static"][..., lat_bounds, lon_bounds],
-                })
-            return inpt, target[..., lat_bounds, lon_bounds]
-
-        except Exception as exc:
-            raise exc
-            LOGGER.exception(
-                "Encountered an error when load training sample %s. Falling back to another "
-                " randomly-chosen sample.",
-                ind
-            )
-            new_ind = np.random.randint(0, len(self))
-            return self[new_ind]
+    def _load_target(
+            self,
+            output_file: str,
+            lat_bounds: slice,
+            lon_bounds: slice
+    ) -> np.ndarray:
+        """
+        Load the surface-precipitation target for a single training sample, restricted
+        to 'lat_bounds'/'lon_bounds'.
+        """
+        with xr.open_dataset(self.training_data_path / output_file, engine="h5netcdf", chunks=None, cache=False) as data:
+            target = data.surface_precip.data
+        data.close()
+        del data
+        return target[..., lat_bounds, lon_bounds]
 
 
     def get_direct_forecast_input(self, init_time: np.datetime64, target_step: int) -> Dict[str, torch.Tensor]:

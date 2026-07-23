@@ -13,7 +13,7 @@ from filelock import FileLock
 import logging
 from pathlib import Path
 import re
-from typing import Tuple
+from typing import List, Tuple
 
 from scipy.constants import speed_of_light
 import numpy as np
@@ -401,6 +401,7 @@ def extract_observations_day(
 @click.argument('sensor_name', type=str)
 @click.argument('year', type=int)
 @click.argument('month', type=int)
+@click.argument('days', nargs=-1, type=int, required=False)
 @click.argument('output_path', type=click.Path())
 @click.option("--n_processes", help="The number of process to use for the data extraction.", default=1)
 @click.option("--domain", help="The target domain.", default="MERRA")
@@ -409,6 +410,7 @@ def process_sensor_data(
         sensor_name,
         year,
         month,
+        days: List[int],
         output_path,
         n_processes:int = 1,
         domain: str = "MERRA",
@@ -420,14 +422,16 @@ def process_sensor_data(
     SENSOR_NAME: Name of the sensor (string)
     YEAR: Year of the data to process (integer)
     MONTH: Month of the data to process (integer)
+    DAYS: Optional day numbers to restrict processing to (defaults to all days of the month)
     OUTPUT_PATH: Path to save the processed data (string/path)
     """
     if month < 1 or month > 12:
         click.echo("Error: Month must be between 1 and 12.")
         return
 
-    _, n_days = monthrange(year, month)
-    days = [4]#list(range(1, n_days + 1))
+    if len(days) == 0:
+        _, n_days = monthrange(year, month)
+        days = list(range(1, n_days + 1))
 
     tile_dims = tuple(map(int, tile_dims.split(",")))
 

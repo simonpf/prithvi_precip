@@ -151,12 +151,12 @@ def run_direct_forecast(
                     res["valid_time"] = (("valid_time",), valid_times)
                 results.append(res)
 
-        except Exception as exc:
-            raise exc
+        except Exception:
             LOGGER.exception(
                 "The forecast @ %s failed with the following error.",
                 init_time
             )
+            raise
 
 
 def run_autoregressive_forecast(

@@ -22,7 +22,10 @@ import xarray as xr
 
 from .precipitation import (
     DirectPrecipForecastDataset,
-    AutoregressivePrecipForecastDataset
+    AutoregressivePrecipForecastDataset,
+    roll_zonal,
+    flip_dim,
+    scale_tensor,
 )
 from ..utils import to_datetime
 
@@ -84,21 +87,20 @@ def transform_observations(
     observations = untile(observations)
     meta_data = untile(meta_data)
     if 0 < roll:
-        observations = torch.roll(observations, roll, dims=-1)
-        meta_data = torch.roll(meta_data, roll, dims=-1)
+        observations = roll_zonal(observations, roll)
+        meta_data = roll_zonal(meta_data, roll)
 
     if flip_v:
-        observations = torch.flip(observations, dims=(-2,))
-        meta_data = torch.flip(meta_data, dims=(-2,))
+        observations = flip_dim(observations, -2)
+        meta_data = flip_dim(meta_data, -2)
 
     if flip_h:
-        observations = torch.flip(observations, dims=(-1,))
-        meta_data = torch.flip(meta_data, dims=(-1,))
+        observations = flip_dim(observations, -1)
+        meta_data = flip_dim(meta_data, -1)
 
     if scale != 1.0:
-        from torchvision.transforms.v2.functional import affine
-        observations = affine(observations, angle=0, translate=[0, 0], shear=0, scale=scale)
-        meta_data = affine(meta_data, angle=0, translate=[0, 0], shear=0, scale=scale)
+        observations = scale_tensor(observations, scale)
+        meta_data = scale_tensor(meta_data, scale)
 
     observations = tile(observations, tile_size)
     meta_data = tile(meta_data, tile_size)
@@ -420,9 +422,6 @@ class ObservationLoader(Dataset):
 
     @cache
     def get_minmax(self, obs_id: int):
-        #var_name = self.obs_vars[min(obs_id, len(self.obs_vars) - 1)]
-        #min_val = self.stats_data[f"{var_name}_min"].data
-        #max_val = self.stats_data[f"{var_name}_max"].data
         return 0, 300
 
     def has_obs(self, time: np.datetime64):
