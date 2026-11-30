@@ -34,6 +34,49 @@ MERRA = AreaDefinition(
     area_extent=[-180.3125, 90, 179.6978, -90]
 )
 
+
+ERA515 = AreaDefinition(
+    area_id="Downsampled ERA5 Grid",
+    description="Regular lat/lon grid.",
+    proj_id="era515",
+    projection={
+        "proj": "longlat",
+        "datum": "WGS84",
+    },
+    width=240,
+    height=120,
+    area_extent=[-0.75, -90.0, 359.25, 90.0]
+)
+
+
+ERA5 = AreaDefinition(
+    area_id="Downsampled ERA5 Grid",
+    description="Regular lat/lon grid.",
+    proj_id="era515",
+    projection={
+        "proj": "longlat",
+        "datum": "WGS84",
+    },
+    width=1440,
+    height=720,
+    area_extent=[-0.125, -90.0, 359.875, 90.0]
+)
+
+
+GLOBAL = AreaDefinition(
+    area_id="GLOBAL 0.1 Degree",
+    description="Regular lat/lon grid.",
+    proj_id="global",
+    projection={
+        "proj": "longlat",
+        "datum": "WGS84",
+    },
+    width=3600,
+    height=1800,
+    area_extent=[-179.5, 89.5, 179.5, -89.5]
+)
+
+
 CONUS005 = AreaDefinition(
     area_id="conus0.1",
     description="Regular lat/lon grid.",
@@ -113,6 +156,7 @@ BRAZIL = AreaDefinition(
     height=384,
     area_extent=[-72, -34, -33.6, 4.4]
 )
+
 
 def get_lonlats(domain: str) -> Tuple[np.ndarray, np.ndarray]:
     """

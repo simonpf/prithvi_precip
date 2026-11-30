@@ -267,12 +267,19 @@ def split_tiles(data: xr.Dataset) -> xr.Dataset:
             var_name = f"{var}_{tile_meridional:02}_{tile_zonal:02}"
             tiles = data[var][{"tiles": tile_mask}].rename(tiles=dim_name)
 
-            if tiles.ndim == 3:
+            if tiles.ndim == 4:
+                # (1, lat_tile, lon_tile, channel) → (channel, lat_tile, lon_tile)
+                tiles = tiles.squeeze(dim_name).transpose("channel", "lat_tile", "lon_tile")
+                split[var_name] = ((dim_name, "lat_tile", "lon_tile"), tiles.data)
+            elif tiles.ndim == 3:
                 tiles = tiles.transpose(dim_name, "lat_tile", "lon_tile")
                 split[var_name] = ((dim_name, "lat_tile", "lon_tile"), tiles.data)
+            elif tiles.ndim == 2:
+                # (1, channel) → (channel,)
+                tiles = tiles.squeeze(dim_name)
+                split[var_name] = ((dim_name,), tiles.data)
             else:
                 split[var_name] = ((dim_name,), tiles.data)
-
 
     return xr.Dataset(split)
 
