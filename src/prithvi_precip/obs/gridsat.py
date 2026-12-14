@@ -67,6 +67,7 @@ e       base_path: Path object pointing to the directory to which to write
         time_step: The time interval over which to integrate observations.
     """
     lons, lats = domains.get_lonlats(domain)
+    lats[180 < lats] -= 360
     lons = lons[0]
     lats = lats[:, 0]
 
@@ -159,7 +160,8 @@ def extract_observations_day(
         output_path: Path,
         domain: str,
         tile_dims: Tuple[int, int] = (30, 32),
-        interval: int = 1
+        interval: int = 1,
+        time_step = np.timedelta64(3, "h"),
 ):
     """
     Extract observation data from all CPCIR files for a given day.
@@ -181,7 +183,13 @@ def extract_observations_day(
         recs += gridsat_b1.get(TimeRange(step, step + np.timedelta64(30, "m")))
     for rec in recs:
         try:
-            extract_observations(output_path, rec.local_path, domain=domain, tile_dims=tile_dims)
+            extract_observations(
+                output_path,
+                rec.local_path,
+                domain=domain,
+                tile_dims=tile_dims,
+                time_step=time_step
+            )
         except:
             LOGGER.exception(
                 "Encountered an error when processing input file %s.",
@@ -218,6 +226,12 @@ def extract_observations_day(
     default=3,
     help="The interval at which to extract observations."
 )
+@click.option(
+    '--time_step',
+    type=int,
+    default=3,
+    help="The time step to use to group the output observations."
+)
 def extract_goes_observations(
         year: int,
         month: int,
@@ -226,7 +240,8 @@ def extract_goes_observations(
         domain: str,
         tile_dims: Tuple[int, int] = (30, 32),
         n_processes: int = 1,
-        interval: int = 1
+        interval: int = 1,
+        time_step: int = 3
 ):
     """
     Extract GOES observations for given year and month.
@@ -245,10 +260,11 @@ def extract_goes_observations(
         days = list(range(1, n_days + 1))
 
     tile_dims = tuple(map(int, tile_dims.split(",")))
+    time_step = np.timedelta64(time_step, "h")
 
     if n_processes > 1:
         LOGGER.info(f"[bold blue]Using {n_processes} processes for downloading data.[/bold blue]")
-        tasks = [(year, month, d, output_path, domain, tile_dims, interval) for d in days]
+        tasks = [(year, month, d, output_path, domain, tile_dims, interval, time_step) for d in days]
 
         with (
                 ProcessPoolExecutor(max_workers=n_processes) as executor,
@@ -271,7 +287,16 @@ def extract_goes_observations(
             task_id = progress.add_task("Extracting data:", total=len(days))
             for d in days:
                 try:
-                    extract_observations_day(year, month, d, output_path, domain, tile_dims, interval)
+                    extract_observations_day(
+                        year,
+                        month,
+                        d,
+                        output_path,
+                        domain,
+                        tile_dims,
+                        interval,
+                        time_step
+                    )
                 except Exception as e:
                     LOGGER.exception(f"Error processing day {d}: {e}")
                 finally:

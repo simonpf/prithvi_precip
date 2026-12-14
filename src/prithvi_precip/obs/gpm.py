@@ -153,6 +153,10 @@ def extract_observations(
         ]
         l1c_obs = l1c_obs.rename(dict([(name, name + "_s1") for name in vars]))
 
+    # Phase 1: resample all swaths to the shared grid and collect per-time-step
+    # observations as plain numpy arrays, deferring all tiling and file I/O.
+    grid_obs = {}  # time -> list of {obs, rel_time, freq, offset, pol, obs_id}
+
     swath_ind = 1
     while f"latitude_s{swath_ind}" in l1c_obs:
 
@@ -179,7 +183,6 @@ def extract_observations(
                 else:
                     offsets.append(float(offs))
                 pols.append("QV")
-
 
         swath_data = l1c_obs[[
             f"longitude_s{swath_ind}",
@@ -231,10 +234,6 @@ def extract_observations(
             ).transpose("latitude", "longitude", ...)
         except ValueError:
             return None
-        sensor_alt = swath_data_r.sensor_alt.data
-        zenith = swath_data_r.zenith.data
-        azimuth = swath_data_r.azimuth.data
-        viewing_angle = swath_data_r.viewing_angle.data
 
         start_time = swath_data.scan_time.min().data
         end_time = swath_data.scan_time.max().data
@@ -242,108 +241,106 @@ def extract_observations(
         end_time = round_time(end_time, time_step)
         times = np.arange(start_time, end_time + time_step, time_step)
 
-        otime = swath_data_r.scan_time.data
-        valid = np.isfinite(otime)
+        scan_time = swath_data_r.scan_time.data
 
         for time in times:
+            mask = (time <= scan_time) * (scan_time <= (time + time_step))
+            if mask.sum() == 0:
+                continue
+
+            rel_time = (scan_time - time).astype("timedelta64[m]").astype("float32")
 
             for chan_ind, (freq, offset, pol) in enumerate(zip(freqs, offsets, pols)):
-
-                mask = (
-                    (time <= swath_data_r.scan_time.data) *
-                    (swath_data_r.scan_time.data <= (time + time_step))
-                )
-                if mask.sum() == 0:
-                    continue
-
                 obs = swath_data_r[f"tbs_s{swath_ind}"].data[..., chan_ind].copy()
                 obs[obs < 0] = np.nan
                 obs[obs > 400] = np.nan
+                obs[~mask] = np.nan
 
-                # Calculate relative time in seconds
-                rel_time = (swath_data_r.scan_time.data - time).astype("timedelta64[m]").astype("float32")
-
-                output = xr.Dataset({
-                    "observations": (("y", "x"), obs),
-                    "time_offset": (("y", "x"), rel_time),
-                })
-
-                output["observations"].data[~mask] = np.nan
-                #output["observation_relative_time"].data[~mask] = np.datetime64("NAT")
-                #output["observation_zenith_angle"].data[~mask] = np.nan
-                #output["observation_azimuth_angle"].data[~mask] = np.nan
-
-                uint16_max = 2 ** 16 - 1
-                encoding = {
-                    "observations": {"dtype": "uint16", "scale_factor": 0.01, "_FillValue": uint16_max, "zlib": True},
-                    "observation_relative_time": {"dtype": "uint16", "_FillValue": uint16_max, "zlib": True},
-                    "observation_zenith_angle": {"dtype": "uint16", "scale_factor": 0.01, "_FillValue": uint16_max, "zlib": True},
-                    "observation_azimuth_angle": {"dtype": "uint16", "scale_factor": 0.01, "_FillValue": uint16_max, "zlib": True},
-                }
-
-                n_rows, n_cols = output.observations.data.shape
+                if not np.isfinite(obs).any():
+                    continue
 
                 obs_name = f"{platform_name}_{sensor_name}_{freq:.02f}_{offset:.02}_{pol.lower()}"
+                obs_id = track_stats(base_path, obs_name, obs)
 
-                valid = np.isfinite(output.observations.data)
-                if valid.sum() == 0:
-                    continue
-                obs_id = track_stats(base_path, obs_name, output.observations.data)
-
-                output = output.coarsen({"y": tile_dims[0], "x": tile_dims[1]})
-                output = output.construct({
-                    "x": ("tiles_zonal", "lon_tile"),
-                    "y": ("tiles_meridional", "lat_tile")
+                grid_obs.setdefault(time, []).append({
+                    "obs": obs,
+                    "rel_time": rel_time,
+                    "freq": freq,
+                    "offset": offset,
+                    "pol": pol,
+                    "obs_id": obs_id,
                 })
-                output = output.stack(tiles=("tiles_meridional", "tiles_zonal"))
-                output = output.transpose("tiles", "lat_tile", "lon_tile")
-                valid_tiles = np.isfinite(output.observations).mean(("lon_tile", "lat_tile")) > 0.25
-                output = output[{"tiles": valid_tiles}].reset_index("tiles")
-
-                tot_tiles = output.tiles.size
-                ones = np.ones(tot_tiles)
-                height = output.lat_tile.size
-                width = output.lon_tile.size
-
-                frequency = freq
-                wavelength = speed_of_light / (freq * 1e9) * 1e6,
-                polarization = encode_polarization(pol)
-                output["wavelength"] = (("tiles",), wavelength * ones)
-                output["frequency"] = (("tiles",), frequency * ones)
-                output["offset"] = (("tiles",), offset * ones)
-                output["polarization"] = (("tiles",), polarization * ones.astype(np.int8))
-                output["obs_id"] = (("tiles",), obs_id * ones.astype(np.int16))
-
-                new_data = split_tiles(output)
-
-                filename = start_time.astype("datetime64[s]").item().strftime("obs_%Y%m%d%H%M%S.nc")
-                output_path = base_path / get_output_path(start_time) / filename
-
-                lock = FileLock(output_path.with_suffix(".lock"))
-                with lock:
-
-                    new_data = split_tiles(output)
-                    if output_path.exists():
-                        existing = xr.load_dataset(output_path)
-                        new_data = combine_tiles(existing, new_data)
-
-                    fill_value = 2 ** 15 - 1
-                    encoding = {}
-                    for var in new_data:
-                        if var.startswith("observations") or var.startswith("time_offset"):
-                            encoding[var] = {
-                                "zlib": True,
-                                "dtype": "int16",
-                                "scale_factor": 0.1,
-                                "_FillValue": fill_value
-                            }
-
-                    if not output_path.parent.exists():
-                        output_path.parent.mkdir(parents=True)
-
-                    new_data.to_netcdf(output_path, encoding=encoding)
 
         swath_ind += 1
+
+    # Phase 2: tile all collected observations and write one file per time step.
+    for time, channels in grid_obs.items():
+
+        # Stack all channels into (y, x, channel) and coarsen once.
+        obs_stack = np.stack([c["obs"] for c in channels], axis=-1)
+        rel_time_stack = np.stack([c["rel_time"] for c in channels], axis=-1)
+
+        output = xr.Dataset({
+            "observations": (("y", "x", "channel"), obs_stack),
+            "time_offset": (("y", "x", "channel"), rel_time_stack),
+        })
+
+        output = output.coarsen({"y": tile_dims[0], "x": tile_dims[1]})
+        output = output.construct({
+            "x": ("tiles_zonal", "lon_tile"),
+            "y": ("tiles_meridional", "lat_tile")
+        })
+        output = output.stack(tiles=("tiles_meridional", "tiles_zonal"))
+        output = output.transpose("tiles", "lat_tile", "lon_tile", "channel")
+
+        # Keep tiles where any channel has sufficient valid coverage.
+        valid_tiles = (
+            np.isfinite(output.observations).mean(("lon_tile", "lat_tile")) > 0.25
+        ).any("channel")
+        output = output[{"tiles": valid_tiles}].reset_index("tiles")
+
+        tot_tiles = output.tiles.size
+        ones = np.ones(tot_tiles)
+
+        freqs = np.array([c["freq"] for c in channels])
+        offsets = np.array([c["offset"] for c in channels])
+        wavelengths = speed_of_light / (freqs * 1e9) * 1e6
+        polarizations = np.array([encode_polarization(c["pol"]) for c in channels])
+        obs_ids = np.array([c["obs_id"] for c in channels])
+
+        output["wavelength"] = (("tiles", "channel"), np.outer(ones, wavelengths))
+        output["frequency"] = (("tiles", "channel"), np.outer(ones, freqs))
+        output["offset"] = (("tiles", "channel"), np.outer(ones, offsets))
+        output["polarization"] = (("tiles", "channel"), np.outer(ones, polarizations).astype(np.int8))
+        output["obs_id"] = (("tiles", "channel"), np.outer(ones, obs_ids).astype(np.int16))
+
+        new_data = split_tiles(output)
+
+        filename = time.astype("datetime64[s]").item().strftime("obs_%Y%m%d%H%M%S.nc")
+        output_path = base_path / get_output_path(time) / filename
+
+        lock = FileLock(output_path.with_suffix(".lock"))
+        with lock:
+
+            if output_path.exists():
+                existing = xr.load_dataset(output_path)
+                new_data = combine_tiles(existing, new_data)
+
+            fill_value = 2 ** 15 - 1
+            encoding = {}
+            for var in new_data:
+                if var.startswith("observations") or var.startswith("time_offset"):
+                    encoding[var] = {
+                        "zlib": True,
+                        "dtype": "int16",
+                        "scale_factor": 0.1,
+                        "_FillValue": fill_value
+                    }
+
+            if not output_path.parent.exists():
+                output_path.parent.mkdir(parents=True)
+
+            new_data.to_netcdf(output_path, encoding=encoding)
 
 
 def extract_observations_day(
