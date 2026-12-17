@@ -5,6 +5,7 @@ prithvi_precip.datasets.s2s
 Datasets for loading WeatherBench ERA5 S2S trainin data.
 """
 from datetime import datetime
+from functools import partial
 import logging
 from pathlib import Path
 from typing import Dict, List, Iterator, Optional, Tuple, Union
@@ -17,9 +18,6 @@ import xarray as xr
 
 from ..utils import (
     find_input_files,
-    load_climatology,
-    load_static_input,
-    load_dynamic_input,
     to_datetime,
     to_datetime64,
 )
@@ -29,7 +27,8 @@ LOGGER = logging.getLogger(__name__)
 
 
 NAN_REPLACEMENT = {
-    108: -0.5 # Sea Ice
+    119: -260, # Sea-Surface Temperature
+    122: -0.5 # Sea Ice
 }
 
 
@@ -47,7 +46,6 @@ def load_position_signal() -> xr.Dataset:
     lons = np.linspace(0, 360, 241)
     lons = 0.5 * (lons[1:] + lons[:-1])
     lats = np.linspace(-90, 90, 121)
-    lats = 0.5 * (lons[1:] + lons[:-1])
     lons = np.deg2rad(lons)
     lats = np.deg2rad(lats)
     lons, lats = np.meshgrid(lons, lats, indexing="xy")
@@ -71,7 +69,7 @@ def load_static_input(time: np.datetime64) -> np.ndarray:
     n_lat = pos_sig.shape[1]
     n_lon = pos_sig.shape[2]
 
-    data = np.zeros((n_time + n_pos, n_lat, n_lon))
+    data = np.zeros((n_time + n_pos, n_lat, n_lon), dtype=np.float32)
 
     doy = time - time.astype("datetime64[Y]").astype(time.dtype)
     doy = doy.astype("timedelta64[D]").astype(int) + 1
@@ -88,6 +86,29 @@ def load_static_input(time: np.datetime64) -> np.ndarray:
     data[n_pos + 3] = np.sin(2 * np.pi * hod / 24)
 
     return data.astype(np.float32)
+
+
+def load_climatology(time: np.datetime64, data_dir: Path) -> np.ndarray:
+    """
+    Load climatology data.
+
+    Args:
+         time: A timestamp defining the time for which to load the input data.
+         data_dir: The root directory containing the Prithvi-WxC training data.
+
+    Return:
+         A numpy array containing the climatology data for the given time.
+    """
+    date = time.astype("datetime64[s]").item()
+    year = date.year
+    doy = (date - datetime(year=year, month=1, day=1)).days
+    # No climatology for leap years :(.
+    doy = min(doy, 364)
+    clim_file = Path(data_dir) / "climatology.nc"
+    with xr.open_dataset(clim_file, engine="h5netcdf", chunks=None, cache=False) as data:
+        clim = data[{"doy": doy}].load().climatology.data.astype(np.float32)
+    data.close()
+    return clim
 
 
 class S2SInputData(Dataset):
@@ -117,6 +138,10 @@ class S2SInputData(Dataset):
         self.data_path = self.training_data_path.parent
         self.max_steps = max_steps
         self.climate = climate
+        with xr.open_dataset(self.training_data_path.parent / "scaling_factors.nc") as scaling_factors:
+            self.sigma = torch.tensor(scaling_factors.input_sigma.data)[None, :, None, None]
+            self.mu = torch.tensor(scaling_factors.input_mean.data)[None, :, None, None]
+        scaling_factors.close()
 
         self.input_time = input_time
         self.time_step = input_time
@@ -141,7 +166,7 @@ class S2SInputData(Dataset):
         output_indices = []
         for ind, sample_time in enumerate(self.input_times):
 
-            input_times = [sample_time - np.timedelta64(step, "h") for step in [0, 24]]
+            input_times = [sample_time - np.timedelta64(24, "h")]
             output_times = [
                 sample_time + np.timedelta64(t_i * self.time_step, "h")
                 for t_i in np.arange(1, self.max_steps + 1)
@@ -156,7 +181,7 @@ class S2SInputData(Dataset):
                     if not input_time in self.input_times:
                         input_inds.append(-1)
                     else:
-                        input_inds.append(np.searchsorted(self.input_times, input_times[0]))
+                        input_inds.append(np.searchsorted(self.input_times, input_time))
                 input_inds.append(ind)
                 input_indices.append(input_inds)
 
@@ -238,20 +263,27 @@ class S2SInputData(Dataset):
         output_files = [self.input_files[ind] for ind in self.output_indices[ind]]
         output_times = [self.input_times[ind] for ind in self.output_indices[ind]]
 
+        dynamic_in = []
+        for path in input_files:
+            with xr.open_dataset(self.training_data_path / path, engine="h5netcdf", chunks=None, cache=False) as data:
+                dynamic_in.append(torch.tensor(data.dynamic.load().data))
+            data.close()
 
-        dynamic_in = [
-            torch.tensor(xr.load_dataset(self.training_data_path / path).dynamic.data)
-            for path in input_files
+        static_times = input_times[-1] + np.arange(0, self.max_steps) * np.timedelta64(self.time_step, "h")
+        static_in = [
+            torch.tensor(load_static_input(static_time)) for static_time in static_times
         ]
-        static_in = torch.tensor(load_static_input(input_times[-1]))
         input_time = (input_times[1] - input_times[0]).astype("timedelta64[h]").astype(np.float32)
         lead_time = (output_times[0] - input_times[1]).astype("timedelta64[h]").astype(np.float32)
 
-        dynamic_out = [
-            torch.tensor(xr.load_dataset(self.training_data_path / path).dynamic.data)
-            for path in output_files
-        ]
-        #climate = [torch.tensor(load_climatology(time, self.data_path)) for time in output_times]
+        dynamic_out = []
+        for path in output_files:
+            with xr.open_dataset(self.training_data_path / path, engine="h5netcdf", chunks=None, cache=False) as data:
+                dynamic_out.append(
+                    torch.tensor(data.dynamic.load().data)
+                )
+                data.close()
+
 
         # Remove one row along lat dimension.
         if self.center_meridionally:
@@ -260,19 +292,31 @@ class S2SInputData(Dataset):
             transform = partial(nn.functional.pad, pad=((0, 0, 0, -1)))
 
         dynamic_in = torch.stack(dynamic_in, 0)
+        static_in = torch.stack(static_in, 0)
         dynamic_out = torch.stack(dynamic_out)
-        for ind, nan in NAN_REPLACEMENT:
-            dynamic_in[:, ind] = np.nan_to_num(dynamic_in[:, ind], nan=nan)
-            dynamic_out[:, ind] = np.nan_to_num(dynamic_out[:, ind], nan=nan)
+
+        for ind, nan in NAN_REPLACEMENT.items():
+            dynamic_in[:, ind] = torch.nan_to_num(dynamic_in[:, ind], nan=nan)
+            dynamic_out[:, ind] = torch.nan_to_num(dynamic_out[:, ind], nan=nan)
 
         x = {
             "x": transform(dynamic_in),
             "static": transform(static_in),
-            #"climate": transform(torch.tensor(climate[0])),
             "input_time": torch.tensor(input_time),
             "lead_time": torch.tensor(lead_time)
         }
-        y = transform(dynamic_out)
 
-        return x, y
+        if self.climate:
+            climate = [torch.tensor(load_climatology(time, self.data_path)) for time in output_times]
+            climate = torch.stack(climate, 0)
+            x["climate"] = transform(climate)
+            y = (transform(dynamic_out) - x["climate"]) / (self.sigma.to(dtype=torch.float32) + 1e-3)
+        else:
+            y = (transform(dynamic_out) - self.mu.to(dtype=torch.float32)) / (self.sigma.to(dtype=torch.float32) + 1e-3)
+
+        targets = {
+            "y": torch.unbind(y),
+            "surface_precip": torch.unbind(y[:, -1]),
+        }
+        return x, targets
 
