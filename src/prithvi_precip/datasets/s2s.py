@@ -227,10 +227,10 @@ class S2SInputData(Dataset):
             )
             climatology = training_local.parent / "climatology.nc"
             if not climatology.exists():
-                shutil.copytree(self.training_data_path.parent / "climatology.nc", climatology, dirs_exist_ok=True)
-            static_data = training_local.parent / "static"
-            if not static_data.exists():
-                shutil.copytree(self.training_data_path.parent / "static", static_data, dirs_exist_ok=True)
+                shutil.copy2(
+                    self.training_data_path.parent / "climatology.nc",
+                    climatology,
+                )
         else:
             if self.climate:
                 climatology = training_local.parent / "climatology.nc"
