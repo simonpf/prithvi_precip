@@ -83,10 +83,10 @@ def load_static_input(time: np.datetime64) -> np.ndarray:
     assert 0 <= hod <= 24
 
     data[0:n_pos] = pos_sig
-    data[n_pos + 0] = np.cos(2 * np.pi * doy / 366)
-    data[n_pos + 1] = np.sin(2 * np.pi * doy / 366)
-    data[n_pos + 2] = np.cos(2 * np.pi * hod / 24)
-    data[n_pos + 3] = np.sin(2 * np.pi * hod / 24)
+    #data[n_pos + 0] = np.cos(2 * np.pi * doy / 366)
+    #data[n_pos + 1] = np.sin(2 * np.pi * doy / 366)
+    #data[n_pos + 2] = np.cos(2 * np.pi * hod / 24)
+    #data[n_pos + 3] = np.sin(2 * np.pi * hod / 24)
 
     return data.astype(np.float32)
 
@@ -126,7 +126,9 @@ class S2SInputData(Dataset):
             climate: bool = True,
             center_meridionally: bool = True,
             local_data: Optional[Path] = None,
-            validation: bool = False
+            validation: bool = False,
+            unbind: bool = False,
+            all_lead_times: bool = False
     ):
 
         """
@@ -164,6 +166,9 @@ class S2SInputData(Dataset):
 
         if self.local_data is not None:
             self.split_and_copy_files()
+
+        self.unbind = unbind
+        self.all_lead_times = all_lead_times
 
 
     def split_and_copy_files(self) -> None:
@@ -436,5 +441,12 @@ class S2SInputData(Dataset):
             "y": torch.unbind(y),
             "surface_precip": torch.unbind(y[:, -1]),
         }
-        return x, targets
 
+        if self.unbind:
+            x["x"] = torch.unbind(x["x"])
+
+        if self.all_lead_times:
+            lead_times = torch.arange(1, self.max_steps + 1) * x["lead_time"]
+            x["lead_time"] = lead_times
+
+        return x, targets
