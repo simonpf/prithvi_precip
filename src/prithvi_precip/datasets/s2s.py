@@ -655,9 +655,10 @@ class S2SGPROFIRData(S2SERA5Data):
         for path in all_files:
             rel_path = Path(path)
             target_path = training_local / rel_path
-            if not target_path.exists():
+            source_path = self.training_data_path / rel_path
+            if source_path.exists() and not target_path.exists():
                 target_path.parent.mkdir(exist_ok=True, parents=True)
-                shutil.copy2(self.training_data_path / rel_path, target_path)
+                shutil.copy2(source_path, target_path)
 
         if local_rank == 0 and not self.validation:
             LOGGER.info(
