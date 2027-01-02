@@ -260,8 +260,8 @@ class S2SERA5Data(Dataset):
             if input_file in input_files:
                 input_times_new.append(input_time)
                 input_files_new.append(input_file)
-        self.input_times = input_times_new
-        self.input_files = input_files_new
+        self.input_times = np.array(input_times_new)
+        self.input_files = np.array(input_files_new)
 
         #output_times_new = []
         #output_files_new = []
@@ -694,8 +694,8 @@ class S2SGPROFIRData(S2SERA5Data):
             if input_file in input_files:
                 input_times_new.append(input_time)
                 input_files_new.append(input_file)
-        self.input_times = input_times_new
-        self.input_files = input_files_new
+        self.input_times = np.array(input_times_new)
+        self.input_files = np.array(input_files_new)
 
         #output_times_new = []
         #output_files_new = []
