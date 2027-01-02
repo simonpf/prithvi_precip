@@ -294,10 +294,10 @@ class S2SERA5Data(Dataset):
                 sample_time + np.timedelta64(t_i * self.time_step, "h")
                 for t_i in np.arange(1, self.max_steps + 1)
             ]
-            output_times = [t_o for t_o in output_times if t_o in self.input_times]
+            valid_output_times = [t_o for t_o in output_times if t_o in self.input_times]
             valid = sample_time in self.input_times and any([t_i in self.input_times for t_i in input_times])
 
-            if valid and len(output_times) > 0:
+            if valid and len(valid_output_times) > 0:
 
                 input_inds = []
                 for input_time in input_times:
@@ -311,7 +311,10 @@ class S2SERA5Data(Dataset):
                 output_inds = []
                 for output_time in output_times:
                     output_ind = np.searchsorted(self.input_times, output_time)
-                    output_inds.append(output_ind)
+                    if self.input_times.size == output_ind or self.input_times[output_ind] != output_time:
+                        output_inds.append(-1)
+                    else:
+                        output_inds.append(output_ind)
                 output_indices.append(output_inds + [-1] * (self.max_steps - len(output_inds)))
 
         return np.array(input_indices), np.array(output_indices)
@@ -383,7 +386,9 @@ class S2SERA5Data(Dataset):
         """
         input_files = [self.input_files[ind] for ind in self.input_indices[ind]]
         input_times = [self.input_times[ind] for ind in self.input_indices[ind]]
-        output_files = [self.input_files[ind] for ind in self.output_indices[ind]]
+        output_files = [
+            self.input_files[ind] if 0 <= ind else None for ind in self.output_indices[ind]
+        ]
         output_times = [self.input_times[ind] for ind in self.output_indices[ind]]
 
         dynamic_in = []
@@ -401,12 +406,14 @@ class S2SERA5Data(Dataset):
 
         dynamic_out = []
         for path in output_files:
-            with xr.open_dataset(self.training_data_path / path, engine="h5netcdf", chunks=None, cache=False) as data:
-                dynamic_out.append(
-                    torch.tensor(data.dynamic.load().data)
-                )
-                data.close()
-
+            if path is None:
+                dynamic_out.append(torch.nan * torch.zeros_like(dynamic_in[-1]))
+            else:
+                with xr.open_dataset(self.training_data_path / path, engine="h5netcdf", chunks=None, cache=False) as data:
+                    dynamic_out.append(
+                        torch.tensor(data.dynamic.load().data)
+                    )
+                    data.close()
 
         # Remove one row along lat dimension.
         if self.center_meridionally:
@@ -478,6 +485,8 @@ class S2SGPROFIRData(S2SERA5Data):
             center_meridionally: Whether to center input grids meridionally instad of removing the last row
                  (which is the default for the original Prithvi-WxC)
         """
+        training_data_path = Path(training_data_path)
+        self.gprof_ir_times, self.gprof_ir_files = self.find_gprof_ir_files(training_data_path)
         super().__init__(
             training_data_path=training_data_path,
             input_time=input_time,
@@ -488,9 +497,6 @@ class S2SGPROFIRData(S2SERA5Data):
             validation=validation,
             unbind=unbind,
             all_lead_times=all_lead_times
-        )
-        self.gprof_ir_times, self.gprof_ir_files = self.find_gprof_ir_files(
-            self.training_data_path
         )
         input_indices = []
         output_indices = []
@@ -547,6 +553,54 @@ class S2SGPROFIRData(S2SERA5Data):
         files = np.array(files)
         return times, files
 
+
+    def calculate_valid_samples(self) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        A tuple of index arrays containing the indices of input- and output files for all training data
+        samples satifying the requested input and lead time combination.
+
+        Return: A tuple '(input_indices, output_indices)' with `input_indices` of shape
+            '(n_samples, n_input_times)' containing the indices of all the input files for each data
+            samples. Similarly, 'output_indices' is a numpy.ndarray of shape '(n_samples, n_lead_times)'
+            containing the corresponding file indices to load for the output data.
+        """
+        input_indices = []
+        output_indices = []
+        for ind, sample_time in enumerate(self.input_times):
+
+            input_times = [sample_time - np.timedelta64(24, "h")]
+            output_times = [
+                sample_time + np.timedelta64(t_i * self.time_step, "h")
+                for t_i in np.arange(1, self.max_steps + 1)
+            ]
+            valid_output_times = [t_o for t_o in output_times if t_o in self.input_times]
+            valid = (
+                sample_time in self.input_times and
+                any([t_i in self.input_times for t_i in input_times]) and
+                any([t_o in self.gprof_ir_times for t_o in output_times])
+            )
+
+            if valid and len(valid_output_times) > 0:
+                input_inds = []
+                for input_time in input_times:
+                    if not input_time in self.input_times:
+                        input_inds.append(-1)
+                    else:
+                        input_inds.append(np.searchsorted(self.input_times, input_time))
+                input_inds.append(ind)
+                input_indices.append(input_inds)
+
+                output_inds = []
+                for output_time in output_times:
+                    output_ind = np.searchsorted(self.input_times, output_time)
+                    if self.input_times.size == output_ind or self.input_times[output_ind] != output_time:
+                        output_inds.append(-1)
+                    else:
+                        output_inds.append(output_ind)
+
+                output_indices.append(output_inds)
+
+        return np.array(input_indices), np.array(output_indices)
 
     def split_and_copy_files(self) -> None:
         """
@@ -661,8 +715,11 @@ class S2SGPROFIRData(S2SERA5Data):
         """
         input_files = [self.input_files[ind] for ind in self.input_indices[ind]]
         input_times = [self.input_times[ind] for ind in self.input_indices[ind]]
-        output_files = [self.input_files[ind] for ind in self.output_indices[ind]]
-        output_times = [self.input_times[ind] for ind in self.output_indices[ind]]
+        output_files = [self.input_files[ind] if 0 <= ind else None for ind in self.output_indices[ind]]
+        output_times = [
+            input_times[-1] + np.timedelta64(t_i * self.time_step, "h")
+            for t_i in np.arange(1, self.max_steps + 1)
+        ]
 
         dynamic_in = []
         for path in input_files:
@@ -679,19 +736,30 @@ class S2SGPROFIRData(S2SERA5Data):
 
         dynamic_out = []
         gprof_ir_precip = []
-        for path in output_files:
-            with xr.open_dataset(self.training_data_path / path, engine="h5netcdf", chunks=None, cache=False) as data:
-                dynamic_out.append(
-                    torch.tensor(data.dynamic.load().data)
-                )
-                data.close()
-            gprof_ir_path = self.training_data_path / self.get_gprof_ir_path(path)
-            with xr.open_dataset(gprof_ir_path, engine="h5netcdf", chunks=None, cache=False) as data:
-                gprof_ir_precip.append(
-                    torch.tensor(data.surface_precip.load().data)
-                )
-                data.close()
 
+        shape = dynamic_in[-1][:, :-1].shape
+
+        for path in output_files:
+
+            if path is None:
+                dynamic_out.append(torch.nan * torch.zeros_like(dynamic_in[-1]))
+                gprof_ir_precip.append(torch.nan * torch.zeros_like(dynamic_in[-1][-1, :-1]))
+            else:
+                with xr.open_dataset(self.training_data_path / path, engine="h5netcdf", chunks=None, cache=False) as data:
+                    dynamic_out.append(
+                        torch.tensor(data.dynamic.load().data)
+                    )
+                    data.close()
+
+                gprof_ir_path = self.training_data_path / self.get_gprof_ir_path(path)
+                if gprof_ir_path.exists():
+                    with xr.open_dataset(gprof_ir_path, engine="h5netcdf", chunks=None, cache=False) as data:
+                        gprof_ir_precip.append(
+                            torch.tensor(data.surface_precip.load().data)
+                        )
+                    data.close()
+                else:
+                    gprof_ir_precip.append(torch.nan * torch.zeros_like(dynamic_in[-1][-1, :-1]))
 
         # Remove one row along lat dimension.
         if self.center_meridionally:
@@ -723,6 +791,8 @@ class S2SGPROFIRData(S2SERA5Data):
         else:
             y = (transform(dynamic_out) - self.mu.to(dtype=torch.float32)) / (self.sigma.to(dtype=torch.float32) + 1e-3)
 
+
+        y[:, -1] = torch.nan
         targets = {
             "y": torch.unbind(y),
             "surface_precip": torch.unbind(gprof_ir_precip),
