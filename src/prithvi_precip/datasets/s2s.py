@@ -594,7 +594,7 @@ class S2SGPROFIRData(S2SERA5Data):
             output_files += list(self.input_files[out_inds])
 
         output_files = set(output_files)
-        gprof_ir_files = set([self.gprof_ir_path(path) for path in output_files])
+        gprof_ir_files = set([self.get_gprof_ir_path(path) for path in output_files])
 
         all_files = input_files.union(output_files).union(gprof_ir_files)
 
